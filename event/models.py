@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -21,12 +23,49 @@ def get_max_test_cases_per_problem():
 
 
 class Event(models.Model):
-    Event_Poster = models.URLField(blank=True, null=True, help_text="Image URL for event poster")
+    MEETING_URL_DOMAINS = ('meet.google.com', 'zoom.us', 'teams.microsoft.com', 'webex.com')
+    MODE_OFFLINE = 'offline'
+    MODE_ONLINE = 'online'
+    MODE_CHOICES = (
+        (MODE_OFFLINE, 'Offline'),
+        (MODE_ONLINE, 'Online'),
+    )
+
+    Event_Poster = models.URLField(blank=True, null=True, help_text="Normal cover image URL shown at the top of the event card")
+    poster_image = models.ImageField(
+        upload_to='event_posters/',
+        blank=True,
+        null=True,
+        help_text="Upload an official event poster image from your device",
+    )
     Event_Name = models.CharField(max_length=100)
+    event_mode = models.CharField(
+        max_length=12,
+        choices=MODE_CHOICES,
+        default=MODE_OFFLINE,
+        help_text="Choose Offline (with venue) or Online (no venue required)",
+    )
     Event_Description = models.TextField(blank=True, null=True)
     Event_Rich_Description = RichTextField(blank=True, null=True)
-    Event_Link = models.URLField(max_length=200, help_text="Registration or joining link")
+    additional_details = models.TextField(
+        blank=True,
+        default='',
+        help_text="Speakers, prerequisites, topics covered, rules, or coordinator instructions",
+    )
+    venue = models.CharField(
+        max_length=200,
+        blank=True,
+        default='',
+        help_text="Event venue or hall (only for Offline events)",
+    )
+    Event_Link = models.URLField(
+        max_length=500,
+        blank=True,
+        default='',
+        help_text="Google Form registration URL (leave blank to use built-in portal registration)",
+    )
     Event_Date = models.DateTimeField(default=timezone.now)
+    end_time = models.TimeField(blank=True, null=True, help_text="Optional end time for the event")
     Event_State = models.BooleanField(default=True, help_text="True if open/upcoming, False if closed")
 
     class Meta:
@@ -34,6 +73,69 @@ class Event(models.Model):
 
     def __str__(self):
         return self.Event_Name
+
+    @staticmethod
+    def is_meeting_link(url):
+        """Return True when a URL points to a video-meeting service rather than a registration form."""
+        raw = (url or '').strip()
+        if not raw:
+            return False
+        host = urlparse(raw).netloc.lower().split(':')[0]
+        return any(host == domain or host.endswith(f'.{domain}') for domain in Event.MEETING_URL_DOMAINS)
+
+    def clean(self):
+        super().clean()
+        if self.event_mode == self.MODE_ONLINE:
+            self.venue = ''
+        if self.Event_Link and self.is_meeting_link(self.Event_Link):
+            raise ValidationError({
+                'Event_Link': (
+                    "Enter a Google Form registration link (e.g., forms.gle or docs.google.com/forms), "
+                    "not a meeting link such as Google Meet."
+                )
+            })
+
+    @property
+    def is_online(self):
+        """Return True when the event runs online rather than at an offline venue."""
+        return self.event_mode == self.MODE_ONLINE
+
+    @property
+    def cover_image_url(self):
+        """Return the normal cover image URL shown at the top of the event card."""
+        return (self.Event_Poster or '').strip()
+
+    @property
+    def poster_url(self):
+        """Return the uploaded event poster URL for the dedicated Poster button/viewer."""
+        if self.poster_image:
+            return self.poster_image.url
+        return ''
+
+    @property
+    def registration_gform_url(self):
+        """Return valid Google Form registration URL (ignoring legacy meeting links)."""
+        link = (self.Event_Link or '').strip()
+        if not link or self.is_meeting_link(link):
+            return ''
+        return link
+
+    @property
+    def formatted_time_range(self):
+        """Return human-readable start time or start-to-end time range in local timezone."""
+        if not self.Event_Date or not hasattr(self.Event_Date, 'strftime'):
+            return ''
+        local_dt = timezone.localtime(self.Event_Date) if timezone.is_aware(self.Event_Date) else self.Event_Date
+        start_str = local_dt.strftime('%I:%M %p').lstrip('0')
+        if self.end_time:
+            end_str = self.end_time.strftime('%I:%M %p').lstrip('0')
+            return f"{start_str} – {end_str}"
+        return start_str
+
+    @property
+    def registration_count(self):
+        """Return number of linked registrations for this event."""
+        return self.registrations.count()
 
 
 class Contest(models.Model):
@@ -169,6 +271,12 @@ class Problem(models.Model):
     order = models.PositiveIntegerField(default=1, help_text="Display sequence inside the contest")
     title = models.CharField(max_length=150)
     slug = models.SlugField(max_length=170, blank=True, help_text="URL slug unique within the contest")
+    storage_folder = models.CharField(
+        max_length=200,
+        blank=True,
+        editable=False,
+        help_text="Directory name under PROBLEMS_ROOT containing init.yml and testcase .in/.out files",
+    )
     difficulty = models.CharField(max_length=20, choices=DIFFICULTY_CHOICES, default='medium')
     description = RichTextField(help_text="Full problem statement and sample walkthrough")
     input_format = models.TextField(blank=True, help_text="Description of input structure")
@@ -177,6 +285,10 @@ class Problem(models.Model):
     explanation = models.TextField(blank=True, help_text="Sample test case explanation or editorial notes")
     time_limit_ms = models.PositiveIntegerField(default=2000, help_text="Time limit in milliseconds for judge evaluation")
     memory_limit_mb = models.PositiveIntegerField(default=256, help_text="Memory limit in MB for judge evaluation")
+    is_active = models.BooleanField(
+        default=True,
+        help_text="Enabled problems are active for participants in this contest",
+    )
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -189,15 +301,46 @@ class Problem(models.Model):
     def __str__(self):
         return f"{self.contest.Contest_Name} — {self.order}. {self.title}"
 
+    @classmethod
+    def build_unique_slug(cls, contest, title, exclude_pk=None):
+        """Generate a contest-unique slug from problem title."""
+        base_slug = slugify(title)[:150] or 'problem'
+        candidate = base_slug
+        suffix = 2
+        qs = cls.objects.filter(contest=contest)
+        if exclude_pk is not None:
+            qs = qs.exclude(pk=exclude_pk)
+        while qs.filter(slug=candidate).exists():
+            candidate = f"{base_slug}-{suffix}"
+            suffix += 1
+        return candidate
+
+    @classmethod
+    def build_unique_storage_folder(cls, contest, slug, exclude_pk=None):
+        """Generate a disk-unique folder name under PROBLEMS_ROOT, matching <slug> when available."""
+        base_folder = (slugify(slug) or 'problem')[:170]
+        candidate = base_folder
+        qs = cls.objects.all()
+        if exclude_pk is not None:
+            qs = qs.exclude(pk=exclude_pk)
+        if qs.filter(storage_folder=candidate).exists():
+            contest_tag = f"contest-{contest.pk}" if contest and contest.pk else "c"
+            candidate = f"{base_folder[:150]}-{contest_tag}"
+            suffix = 2
+            while qs.filter(storage_folder=candidate).exists():
+                candidate = f"{base_folder[:145]}-{contest_tag}-{suffix}"
+                suffix += 1
+        return candidate
+
     def save(self, *args, **kwargs):
         if not self.slug:
-            base_slug = slugify(self.title)[:150] or 'problem'
-            candidate = base_slug
-            suffix = 2
-            while Problem.objects.filter(contest=self.contest, slug=candidate).exclude(pk=self.pk).exists():
-                candidate = f"{base_slug}-{suffix}"
-                suffix += 1
-            self.slug = candidate
+            self.slug = self.build_unique_slug(self.contest, self.title, exclude_pk=self.pk)
+        if self.pk:
+            prev_slug = Problem.objects.filter(pk=self.pk).values_list('slug', flat=True).first()
+            if not self.storage_folder or (prev_slug and prev_slug != self.slug):
+                self.storage_folder = self.build_unique_storage_folder(self.contest, self.slug, exclude_pk=self.pk)
+        elif not self.storage_folder:
+            self.storage_folder = self.build_unique_storage_folder(self.contest, self.slug, exclude_pk=self.pk)
         super().save(*args, **kwargs)
 
     @property
@@ -212,6 +355,11 @@ class Problem(models.Model):
     @property
     def hidden_test_cases(self):
         return self.test_cases.filter(is_public=False).order_by('order', 'id')
+
+    @property
+    def folder_name(self):
+        """Return effective directory name inside PROBLEMS_ROOT."""
+        return self.storage_folder or self.slug or f"problem-{self.pk}"
 
 
 class ProblemStarterCode(models.Model):
@@ -261,6 +409,10 @@ class TestCase(models.Model):
 
     def clean(self):
         super().clean()
+        if self.marks is None or self.marks < 0:
+            raise ValidationError({'marks': "Marks must be 0 or a positive integer."})
+        if self.expected_output is None or not str(self.expected_output).strip():
+            raise ValidationError({'expected_output': "Expected output cannot be empty."})
         if not self.problem_id:
             return
         max_total, max_public, max_hidden = get_test_case_limits()

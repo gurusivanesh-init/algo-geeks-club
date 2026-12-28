@@ -11,15 +11,35 @@ from machina import urls as machina_urls
 from event import views as event_views
 from registration import views as registration_views
 
-admin.site.site_header = 'TCE Coders Club Dashboard'
+admin.site.site_header = 'Algo Geeks Club Dashboard'
 admin.site.index_title = 'Admin'
-admin.site.site_title = 'TCE Coders Club'
+admin.site.site_title = 'Algo Geeks Club'
 
 urlpatterns = [
     # Core pages
     path('', event_views.home, name='home'),
     path('events/', event_views.events, name='events'),
     path('contests/', event_views.contests, name='contests'),
+    path('manage/events/', event_views.manage_events, name='manage_events'),
+    path('manage/events/create/', event_views.event_create, name='event_create'),
+    path('manage/events/<int:pk>/edit/', event_views.event_edit, name='event_edit'),
+    path('manage/events/<int:pk>/delete/', event_views.event_delete, name='event_delete'),
+    path('manage/events/<int:pk>/participants/', event_views.event_participants, name='event_participants'),
+    path(
+        'manage/events/<int:pk>/participants/<int:reg_id>/toggle-attendance/',
+        event_views.toggle_event_participant_attendance,
+        name='toggle_event_participant_attendance',
+    ),
+    path(
+        'manage/events/<int:pk>/participants/export/',
+        event_views.export_event_participants_csv,
+        name='export_event_participants_csv',
+    ),
+    path(
+        'manage/events/<int:pk>/participants/csv-sample/',
+        event_views.download_event_participants_csv_sample,
+        name='download_event_participants_csv_sample',
+    ),
     path('manage/contests/', event_views.manage_contests, name='manage_contests'),
     path('manage/contests/create/', event_views.contest_create, name='contest_create'),
     path('manage/contests/<int:pk>/edit/', event_views.contest_edit, name='contest_edit'),
@@ -34,6 +54,66 @@ urlpatterns = [
         'manage/contests/<int:pk>/participants/export/',
         event_views.export_contest_participants_csv,
         name='export_contest_participants_csv',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/',
+        event_views.manage_contest_problems,
+        name='manage_contest_problems',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/add/',
+        event_views.problem_create,
+        name='problem_create',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/import/',
+        event_views.problem_import,
+        name='problem_import',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/configure/',
+        event_views.contest_problem_configure,
+        name='contest_problem_configure',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/configure/',
+        event_views.problem_configure,
+        name='problem_configure',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/edit/',
+        event_views.problem_edit,
+        name='problem_edit',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/delete/',
+        event_views.problem_delete,
+        name='problem_delete',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/preview/',
+        event_views.problem_preview,
+        name='problem_preview',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/test-cases/',
+        event_views.manage_problem_test_cases,
+        name='manage_problem_test_cases',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/test-cases/csv-sample/',
+        event_views.download_testcase_csv_sample,
+        name='download_testcase_csv_sample',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/test-cases/<int:case_id>/edit/',
+        event_views.test_case_edit,
+        name='test_case_edit',
+    ),
+    path(
+        'manage/contests/<int:contest_id>/problems/<int:problem_id>/test-cases/<int:case_id>/delete/',
+        event_views.test_case_delete,
+        name='test_case_delete',
     ),
     path('admin/', admin.site.urls),
 

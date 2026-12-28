@@ -1,7 +1,13 @@
+import io
+import os
+import shutil
+import tempfile
 from datetime import timedelta
+from pathlib import Path
 
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -17,7 +23,31 @@ from .models import (
     TestCase as ContestTestCase,
     TestCaseResult,
 )
-from .services import recalculate_contest_leaderboard, sync_leaderboard_to_registrations
+from .services import (
+    evaluate_execution_outputs,
+    get_execution_test_cases,
+    get_problem_sample_cases,
+    recalculate_contest_leaderboard,
+    sync_leaderboard_to_registrations,
+)
+from .testcase_storage import get_problem_dir, parse_init_yml
+
+
+class _IsolatedProblemsRootMixin:
+    """Redirect PROBLEMS_ROOT into a temporary directory per test class."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._problems_tmp_dir = tempfile.mkdtemp(prefix='agc_test_problems_')
+        cls._problems_override = override_settings(PROBLEMS_ROOT=Path(cls._problems_tmp_dir))
+        cls._problems_override.enable()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._problems_override.disable()
+        shutil.rmtree(cls._problems_tmp_dir, ignore_errors=True)
+        super().tearDownClass()
 
 
 class EventAndContestViewTests(TestCase):
@@ -40,8 +70,9 @@ class EventAndContestViewTests(TestCase):
         """Verify homepage renders successfully."""
         response = self.client.get(reverse('home'))
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'TCE Coders Club')
+        self.assertContains(response, 'Algo Geeks Club')
         self.assertContains(response, 'Create. Build. Innovate.')
+        self.assertContains(response, 'https://www.tce.edu/academics/departments/computer-science-engineering')
 
     def test_events_view_lists_events(self):
         """Verify events page displays scheduled events."""
@@ -63,7 +94,7 @@ class EventAndContestViewTests(TestCase):
         self.assertEqual(str(self.contest1), 'CodeSprint September 2026')
 
 
-class ContestManagementTests(TestCase):
+class ContestManagementTests(_IsolatedProblemsRootMixin, TestCase):
     def setUp(self):
         self.client = Client()
         self.staff_user = User.objects.create_user(
@@ -345,7 +376,7 @@ class ContestManagementTests(TestCase):
         self.assertEqual(expired_contest.registrations.count(), 0)
 
 
-class ContestPlatformAdminTests(TestCase):
+class ContestPlatformAdminTests(_IsolatedProblemsRootMixin, TestCase):
     def setUp(self):
         self.client = Client()
         self.admin_user = User.objects.create_superuser(
@@ -653,3 +684,1175 @@ class ContestPlatformAdminTests(TestCase):
         })
         self.contest.refresh_from_db()
         self.assertTrue(self.contest.Contest_State)
+
+
+class ProblemManagementTests(_IsolatedProblemsRootMixin, TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.staff_user = User.objects.create_user(
+            username='problem_coord',
+            email='pcoord@tce.edu',
+            password='CoordPassword123!',
+            is_staff=True,
+        )
+        self.student_user = User.objects.create_user(
+            username='student_22C501',
+            email='student501@student.tce.edu',
+            password='StudentPassword123!',
+            is_staff=False,
+        )
+        self.contest = Contest.objects.create(
+            Contest_Name='June Algorithmic Cup',
+            Contest_State=True,
+            is_internal=True,
+            created_by=self.staff_user,
+        )
+        self.other_contest = Contest.objects.create(
+            Contest_Name='July Sprint',
+            Contest_State=True,
+            is_internal=True,
+            created_by=self.staff_user,
+        )
+
+    def test_problem_management_access_control(self):
+        """Only authenticated staff can access portal problem management views."""
+        list_url = reverse('manage_contest_problems', args=[self.contest.pk])
+        add_url = reverse('problem_create', args=[self.contest.pk])
+
+        anon_res = self.client.get(list_url)
+        self.assertEqual(anon_res.status_code, 302)
+        self.assertIn('/sign-in/', anon_res.url)
+
+        self.client.login(username='student_22C501', password='StudentPassword123!')
+        student_res = self.client.get(add_url)
+        self.assertEqual(student_res.status_code, 302)
+        self.assertEqual(student_res.url, reverse('dashboard'))
+
+        self.client.login(username='problem_coord', password='CoordPassword123!')
+        self.assertEqual(self.client.get(list_url).status_code, 200)
+        self.assertEqual(self.client.get(add_url).status_code, 200)
+
+    def test_coordinator_create_edit_filter_and_delete_problem(self):
+        """Coordinators can add, edit, filter, scope-check, and delete contest problems."""
+        self.client.login(username='problem_coord', password='CoordPassword123!')
+        add_url = reverse('problem_create', args=[self.contest.pk])
+        list_url = reverse('manage_contest_problems', args=[self.contest.pk])
+
+        # Verify default order starts at 1
+        get_add = self.client.get(add_url)
+        self.assertEqual(get_add.context['form'].initial['order'], 1)
+
+        create_res = self.client.post(add_url, data={
+            'order': '1',
+            'title': 'Maximum Subarray Sum',
+            'slug': '',
+            'difficulty': 'medium',
+            'time_limit_ms': '1500',
+            'memory_limit_mb': '256',
+            'description': '<p>Find the contiguous subarray with the largest sum.</p>',
+            'input_format': 'First line N, second line N integers.',
+            'output_format': 'Single integer maximum sum.',
+            'constraints': '1 <= N <= 10^5',
+            'explanation': 'Subarray [4, -1, 2, 1] has sum 6.',
+        })
+        self.assertEqual(create_res.status_code, 302)
+        self.assertEqual(create_res.url, list_url)
+
+        problem = Problem.objects.get(contest=self.contest, title='Maximum Subarray Sum')
+        self.assertEqual(problem.slug, 'maximum-subarray-sum')
+        self.assertEqual(problem.time_limit_ms, 1500)
+
+        # Next problem auto-defaults order to 2
+        get_add_second = self.client.get(add_url)
+        self.assertEqual(get_add_second.context['form'].initial['order'], 2)
+
+        # Attach test cases and check annotated summary on list page
+        ContestTestCase.objects.create(
+            problem=problem, order=1, input_data='5\n1 2 3 4 5', expected_output='15', is_public=True, marks=25
+        )
+        ContestTestCase.objects.create(
+            problem=problem, order=2, input_data='3\n-1 -2 -3', expected_output='-1', is_public=False, marks=75
+        )
+
+        list_res = self.client.get(list_url)
+        self.assertEqual(list_res.status_code, 200)
+        self.assertContains(list_res, 'Maximum Subarray Sum')
+        self.assertContains(list_res, '1</span> public')
+        self.assertContains(list_res, '1</span> hidden')
+        self.assertEqual(list_res.context['total_marks'], 100)
+
+        # Filter by difficulty and query
+        self.assertNotContains(self.client.get(list_url, {'difficulty': 'hard'}), 'Maximum Subarray Sum')
+        self.assertContains(self.client.get(list_url, {'q': 'Subarray'}), 'Maximum Subarray Sum')
+
+        # Cross-contest scoping returns 404
+        wrong_edit_url = reverse('problem_edit', args=[self.other_contest.pk, problem.pk])
+        self.assertEqual(self.client.get(wrong_edit_url).status_code, 404)
+
+        # Edit problem
+        edit_url = reverse('problem_edit', args=[self.contest.pk, problem.pk])
+        self.assertEqual(self.client.get(edit_url).status_code, 200)
+        edit_res = self.client.post(edit_url, data={
+            'order': '1',
+            'title': 'Maximum Subarray Sum Updated',
+            'slug': 'max-subarray-updated',
+            'difficulty': 'hard',
+            'time_limit_ms': '2500',
+            'memory_limit_mb': '512',
+            'description': '<p>Updated problem statement.</p>',
+            'input_format': 'Updated input format.',
+            'output_format': 'Updated output format.',
+            'constraints': '1 <= N <= 2*10^5',
+            'explanation': 'Updated explanation.',
+        })
+        self.assertEqual(edit_res.status_code, 302)
+        problem.refresh_from_db()
+        self.assertEqual(problem.title, 'Maximum Subarray Sum Updated')
+        self.assertEqual(problem.slug, 'max-subarray-updated')
+        self.assertEqual(problem.difficulty, 'hard')
+        self.assertEqual(problem.memory_limit_mb, 512)
+
+        # Delete confirmation shows test case impact, POST deletes
+        delete_url = reverse('problem_delete', args=[self.contest.pk, problem.pk])
+        del_get = self.client.get(delete_url)
+        self.assertEqual(del_get.status_code, 200)
+        self.assertContains(del_get, 'Attached Test Cases')
+        self.assertEqual(del_get.context['test_case_count'], 2)
+
+        del_post = self.client.post(delete_url)
+        self.assertEqual(del_post.status_code, 302)
+        self.assertFalse(Problem.objects.filter(pk=problem.pk).exists())
+
+    def test_problem_form_validates_limits_and_contest_unique_slug(self):
+        """ProblemManageForm validates positive limits and contest-scoped slug uniqueness."""
+        Problem.objects.create(
+            contest=self.contest,
+            order=1,
+            title='Binary Search',
+            slug='binary-search',
+            description='<p>Search sorted array.</p>',
+        )
+        self.client.login(username='problem_coord', password='CoordPassword123!')
+
+        # Duplicate slug in same contest is rejected
+        dup_res = self.client.post(reverse('problem_create', args=[self.contest.pk]), data={
+            'order': '0',
+            'title': 'Another Binary Search',
+            'slug': 'binary-search',
+            'difficulty': 'easy',
+            'time_limit_ms': '50',
+            'memory_limit_mb': '8',
+            'description': '<p>Desc</p>',
+        })
+        self.assertEqual(dup_res.status_code, 200)
+        errors = dup_res.context['form'].errors
+        self.assertIn('slug', errors)
+        self.assertIn('order', errors)
+        self.assertIn('time_limit_ms', errors)
+        self.assertIn('memory_limit_mb', errors)
+
+        # Same slug in a different contest is allowed
+        other_res = self.client.post(reverse('problem_create', args=[self.other_contest.pk]), data={
+            'order': '1',
+            'title': 'Binary Search',
+            'slug': 'binary-search',
+            'difficulty': 'easy',
+            'time_limit_ms': '1000',
+            'memory_limit_mb': '128',
+            'description': '<p>Search sorted array.</p>',
+        })
+        self.assertEqual(other_res.status_code, 302)
+        self.assertTrue(Problem.objects.filter(contest=self.other_contest, slug='binary-search').exists())
+
+
+class DynamicTestCaseManagementTests(_IsolatedProblemsRootMixin, TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.staff_user = User.objects.create_user(
+            username='tc_coord',
+            email='tccoord@tce.edu',
+            password='CoordPassword123!',
+            is_staff=True,
+        )
+        self.student_user = User.objects.create_user(
+            username='student_22C601',
+            email='student601@student.tce.edu',
+            password='StudentPassword123!',
+            is_staff=False,
+        )
+        self.contest = Contest.objects.create(
+            Contest_Name='Autumn Challenge',
+            Contest_State=True,
+            is_internal=True,
+            created_by=self.staff_user,
+        )
+        self.problem = Problem.objects.create(
+            contest=self.contest,
+            order=1,
+            title='Sum of Two Numbers',
+            difficulty='easy',
+            description='<p>Given two integers A and B, print their sum.</p>',
+            input_format='Two space-separated integers A and B.',
+            output_format='Single integer A + B.',
+            time_limit_ms=1000,
+            memory_limit_mb=128,
+        )
+
+    def test_test_case_portal_access_control(self):
+        """Only authenticated staff can access Manage Test Cases, Edit, Delete, and Preview routes."""
+        tc = ContestTestCase.objects.create(
+            problem=self.problem, order=1, input_data='1 2', expected_output='3', is_public=True, marks=1
+        )
+        protected_urls = [
+            reverse('manage_problem_test_cases', args=[self.contest.pk, self.problem.pk]),
+            reverse('test_case_edit', args=[self.contest.pk, self.problem.pk, tc.pk]),
+            reverse('test_case_delete', args=[self.contest.pk, self.problem.pk, tc.pk]),
+            reverse('problem_preview', args=[self.contest.pk, self.problem.pk]),
+        ]
+        for url in protected_urls:
+            anon_res = self.client.get(url)
+            self.assertEqual(anon_res.status_code, 302)
+            self.assertIn('/sign-in/', anon_res.url)
+
+        self.client.login(username='student_22C601', password='StudentPassword123!')
+        for url in protected_urls:
+            student_res = self.client.get(url)
+            self.assertEqual(student_res.status_code, 302)
+            self.assertEqual(student_res.url, reverse('dashboard'))
+
+    def test_add_edit_delete_renumbering_and_init_yml_sync(self):
+        """Verify adding, editing only target files, deleting case 3 of 10 with safe renumbering, and zero/negative marks."""
+        self.client.login(username='tc_coord', password='CoordPassword123!')
+        manage_url = reverse('manage_problem_test_cases', args=[self.contest.pk, self.problem.pk])
+        pdir = get_problem_dir(self.problem)
+        self.assertTrue((pdir / 'init.yml').exists())
+
+        # Create 10 cases: cases 1..3 Public (marks 0, 1, 2), cases 4..10 Hidden (marks 3 each)
+        sample_cases = [
+            ('0 0\r\n', '0', 0, 'True'),
+            ('5 10', '15', 1, 'True'),
+            ('10 20', '30', 2, 'True'),
+        ] + [
+            (f'{i} {i * 2}', f'{i * 3}', 3, 'False')
+            for i in range(4, 11)
+        ]
+        for idx, (inp, out, marks, is_pub) in enumerate(sample_cases, start=1):
+            get_res = self.client.get(manage_url)
+            self.assertEqual(get_res.context['next_case_number'], idx)
+            post_res = self.client.post(manage_url, {
+                'action': 'add_case',
+                'input_data': inp,
+                'expected_output': out,
+                'marks': str(marks),
+                'is_public': is_pub,
+            })
+            self.assertEqual(post_res.status_code, 302)
+            self.assertEqual((pdir / f'{idx}.in').read_text(encoding='utf-8'), inp.replace('\r\n', '\n'))
+            self.assertEqual((pdir / f'{idx}.out').read_text(encoding='utf-8'), out)
+
+        meta = parse_init_yml(pdir / 'init.yml')
+        self.assertEqual(meta['total_test_cases'], 10)
+        self.assertEqual(meta['public_test_cases'], 3)
+        self.assertEqual(meta['hidden_test_cases'], 7)
+        self.assertEqual(meta['total_marks'], 24)
+        self.assertEqual(len(meta['test_cases']), 10)
+
+        # Confirm UI table omits legacy Type column
+        table_res = self.client.get(manage_url)
+        self.assertContains(table_res, '0 0')
+        self.assertNotContains(table_res, '<th>Type</th>', html=False)
+
+        # Validation rejects negative marks and >10 cases
+        neg_res = self.client.post(manage_url, {
+            'action': 'add_case',
+            'input_data': '1 1',
+            'expected_output': '2',
+            'marks': '-5',
+            'is_public': 'False',
+        })
+        self.assertEqual(neg_res.status_code, 200)
+        self.assertIn('marks', neg_res.context['form'].errors)
+
+        # Edit Case 3: only 3.in, 3.out, and init.yml change (other files stay untouched)
+        case_1_mtime_before = (pdir / '1.in').stat().st_mtime_ns
+        case_4_mtime_before = (pdir / '4.in').stat().st_mtime_ns
+        case3 = ContestTestCase.objects.get(problem=self.problem, order=3)
+        edit_url = reverse('test_case_edit', args=[self.contest.pk, self.problem.pk, case3.pk])
+        edit_res = self.client.post(edit_url, {
+            'input_data': '100 250',
+            'expected_output': '350',
+            'marks': '5',
+            'is_public': 'True',
+        })
+        self.assertEqual(edit_res.status_code, 302)
+        self.assertEqual((pdir / '3.in').read_text(encoding='utf-8'), '100 250')
+        self.assertEqual((pdir / '3.out').read_text(encoding='utf-8'), '350')
+        self.assertEqual((pdir / '1.in').stat().st_mtime_ns, case_1_mtime_before)
+        self.assertEqual((pdir / '4.in').stat().st_mtime_ns, case_4_mtime_before)
+
+        # Delete Case 3 from 10-case problem -> remaining 1..9 cleanly renumbered, 10.in removed
+        del_url = reverse('test_case_delete', args=[self.contest.pk, self.problem.pk, case3.pk])
+        self.assertEqual(self.client.get(del_url).status_code, 200)
+        del_res = self.client.post(del_url)
+        self.assertEqual(del_res.status_code, 302)
+
+        self.assertFalse((pdir / '10.in').exists())
+        self.assertFalse((pdir / '10.out').exists())
+        orders = list(self.problem.test_cases.order_by('order').values_list('order', flat=True))
+        self.assertEqual(orders, list(range(1, 10)))
+        # Old Case 4 ("4 8" -> "12") must now be 3.in / 3.out without data loss
+        self.assertEqual((pdir / '3.in').read_text(encoding='utf-8'), '4 8')
+        self.assertEqual((pdir / '3.out').read_text(encoding='utf-8'), '12')
+        # Old Case 10 ("10 20" -> "30") must now be 9.in / 9.out
+        self.assertEqual((pdir / '9.in').read_text(encoding='utf-8'), '10 20')
+        self.assertEqual((pdir / '9.out').read_text(encoding='utf-8'), '30')
+
+        meta_after = parse_init_yml(pdir / 'init.yml')
+        self.assertEqual(meta_after['total_test_cases'], 9)
+        self.assertEqual(meta_after['public_test_cases'], 2)
+        self.assertEqual(meta_after['hidden_test_cases'], 7)
+        self.assertEqual(meta_after['total_marks'], 22)
+
+    def test_public_samples_preview_and_execution_mode_visibility(self):
+        """Public samples read from disk .in/.out files, exclude hidden data, and enforce Run Code / Run Test / Submit rules."""
+        self.client.login(username='tc_coord', password='CoordPassword123!')
+        manage_url = reverse('manage_problem_test_cases', args=[self.contest.pk, self.problem.pk])
+        self.client.post(manage_url, {
+            'action': 'add_case', 'input_data': '5 10', 'expected_output': '15', 'marks': '1', 'is_public': 'True',
+        })
+        self.client.post(manage_url, {
+            'action': 'add_case', 'input_data': '-99 4', 'expected_output': '-95', 'marks': '4', 'is_public': 'False',
+        })
+
+        # Problem preview displays public samples cleanly and never leaks hidden I/O
+        preview_url = reverse('problem_preview', args=[self.contest.pk, self.problem.pk])
+        preview_res = self.client.get(preview_url)
+        self.assertEqual(preview_res.status_code, 200)
+        self.assertContains(preview_res, 'Sample Input')
+        self.assertContains(preview_res, '5 10')
+        self.assertContains(preview_res, '15')
+        self.assertNotContains(preview_res, '-99 4')
+        self.assertNotContains(preview_res, '-95')
+
+        # Edit public case -> preview sample updates immediately from 1.in/1.out
+        pub_tc = ContestTestCase.objects.get(problem=self.problem, order=1)
+        self.client.post(reverse('test_case_edit', args=[self.contest.pk, self.problem.pk, pub_tc.pk]), {
+            'input_data': '12 8',
+            'expected_output': '20',
+            'marks': '1',
+            'is_public': 'True',
+        })
+        self.assertEqual(get_problem_sample_cases(self.problem)[0]['input_data'], '12 8')
+        preview_res2 = self.client.get(preview_url)
+        self.assertContains(preview_res2, '12 8')
+        self.assertNotContains(preview_res2, '5 10')
+
+        # Execution mode checks
+        self.assertEqual([c['case'] for c in get_execution_test_cases(self.problem, 'run_code')], [1])
+        self.assertEqual([c['case'] for c in get_execution_test_cases(self.problem, 'run_test')], [1, 2])
+        self.assertEqual([c['case'] for c in get_execution_test_cases(self.problem, 'submit')], [1, 2])
+
+        # Evaluate partial score (case 1 passes 1pt, case 2 fails 0pt) & verify hidden I/O stays masked
+        run_code_res = evaluate_execution_outputs(self.problem, {1: '20'}, mode='run_code')
+        self.assertEqual(run_code_res['passed_count'], 1)
+        self.assertEqual(run_code_res['results'][0]['input_data'], '12 8')
+
+        run_test_res = evaluate_execution_outputs(self.problem, {1: '20', 2: '-95'}, mode='run_test')
+        self.assertEqual(run_test_res['passed_count'], 2)
+        self.assertIsNone(run_test_res['results'][1]['input_data'])
+        self.assertIsNone(run_test_res['results'][1]['expected_output'])
+
+        submit_res = evaluate_execution_outputs(self.problem, {1: '20', 2: 'wrong'}, mode='submit')
+        self.assertEqual(submit_res['total_score'], 1)
+        self.assertEqual(submit_res['max_score'], 5)
+        self.assertEqual(submit_res['results'][0]['marks_awarded'], 1)
+        self.assertEqual(submit_res['results'][1]['marks_awarded'], 0)
+        self.assertIsNone(submit_res['results'][1]['input_data'])
+        self.assertIsNone(submit_res['results'][1]['expected_output'])
+
+    def test_bulk_csv_upload_and_slug_rename_and_delete_cleanup(self):
+        """CSV bulk import creates .in/.out + init.yml; problem slug rename moves directory; delete cleans folder."""
+        self.client.login(username='tc_coord', password='CoordPassword123!')
+        manage_url = reverse('manage_problem_test_cases', args=[self.contest.pk, self.problem.pk])
+
+        # Download sample CSV
+        sample_res = self.client.get(reverse('download_testcase_csv_sample', args=[self.contest.pk, self.problem.pk]))
+        self.assertEqual(sample_res.status_code, 200)
+        self.assertIn('expected_output', sample_res.content.decode('utf-8'))
+
+        csv_body = "input,expected_output,marks,visibility\n1 2,3,1,public\n4 5,9,2,hidden\n-1 1,0,3,hidden\n"
+        uploaded = SimpleUploadedFile('cases.csv', csv_body.encode('utf-8'), content_type='text/csv')
+        res = self.client.post(manage_url, {
+            'action': 'import_csv',
+            'csv_file': uploaded,
+        })
+        self.assertEqual(res.status_code, 302)
+        pdir = get_problem_dir(self.problem)
+        self.assertEqual((pdir / '2.in').read_text(encoding='utf-8'), '4 5')
+        self.assertEqual(parse_init_yml(pdir / 'init.yml')['total_marks'], 6)
+
+        # Reject invalid CSV (exceeding public limit)
+        bad_csv = "input,expected_output,marks,visibility\n1,1,1,public\n2,2,1,public\n3,3,1,public\n"
+        bad_upload = SimpleUploadedFile('bad.csv', bad_csv.encode('utf-8'), content_type='text/csv')
+        bad_res = self.client.post(manage_url, {'action': 'import_csv', 'csv_file': bad_upload})
+        self.assertEqual(bad_res.status_code, 200)
+        self.assertEqual(self.problem.test_cases.count(), 3)
+
+        # Rename slug moves folder cleanly
+        old_dir = pdir
+        self.problem.slug = 'sum-of-two-numbers-v2'
+        self.problem.save()
+        new_dir = get_problem_dir(self.problem)
+        self.assertFalse(old_dir.exists())
+        self.assertTrue((new_dir / '1.in').exists())
+        self.assertTrue((new_dir / 'init.yml').exists())
+
+        # Deleting problem removes directory cleanly
+        self.problem.delete()
+        self.assertFalse(new_dir.exists())
+
+
+class ProblemSelectAndConfigureTests(_IsolatedProblemsRootMixin, TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.staff_user = User.objects.create_user(
+            username='cfg_coord',
+            email='cfgcoord@tce.edu',
+            password='CoordPassword123!',
+            is_staff=True,
+        )
+        self.student_user = User.objects.create_user(
+            username='student_22C701',
+            email='student701@student.tce.edu',
+            password='StudentPassword123!',
+            is_staff=False,
+        )
+        self.source_contest = Contest.objects.create(
+            Contest_Name='Archive Contest 2026',
+            Contest_State=True,
+            is_internal=True,
+            created_by=self.staff_user,
+        )
+        self.target_contest = Contest.objects.create(
+            Contest_Name='December Contest 2026',
+            Contest_State=True,
+            is_internal=True,
+            allowed_languages='python,cpp',
+            created_by=self.staff_user,
+        )
+        self.source_problem = Problem.objects.create(
+            contest=self.source_contest,
+            order=1,
+            title='Factorial of a Number',
+            difficulty='easy',
+            description='<p>Compute N factorial.</p>',
+            input_format='Single integer N',
+            output_format='Integer N!',
+            constraints='0 <= N <= 12',
+            time_limit_ms=1500,
+            memory_limit_mb=128,
+        )
+        ContestTestCase.objects.create(
+            problem=self.source_problem, order=1, input_data='5', expected_output='120', is_public=True, marks=2
+        )
+        ContestTestCase.objects.create(
+            problem=self.source_problem, order=2, input_data='0', expected_output='1', is_public=False, marks=3
+        )
+        ProblemStarterCode.objects.create(
+            problem=self.source_problem, language='python', starter_code='def fact(n):\n    pass\n'
+        )
+        self.target_prob_one = Problem.objects.create(
+            contest=self.target_contest,
+            order=1,
+            title='Warmup Echo',
+            difficulty='easy',
+            description='<p>Print input.</p>',
+        )
+
+    def test_select_and_import_existing_problem_and_configure_options(self):
+        """Coordinators can import an existing problem into a contest and configure order, visibility, limits, and starter code."""
+        self.client.login(username='cfg_coord', password='CoordPassword123!')
+
+        # Edit Contest page includes both problem switcher and existing-problem selector
+        contest_edit_res = self.client.get(reverse('contest_edit', args=[self.target_contest.pk]))
+        self.assertEqual(contest_edit_res.status_code, 200)
+        self.assertContains(contest_edit_res, 'Select &amp; Configure Contest Problems')
+        self.assertContains(contest_edit_res, 'Factorial of a Number')
+
+        # Import source_problem into target_contest
+        import_url = reverse('problem_import', args=[self.target_contest.pk])
+        import_res = self.client.post(import_url, {
+            'source_problem': str(self.source_problem.pk),
+            'is_active': 'on',
+        })
+        self.assertEqual(import_res.status_code, 302)
+
+        cloned = Problem.objects.get(contest=self.target_contest, title='Factorial of a Number')
+        self.assertEqual(import_res.url, reverse('problem_configure', args=[self.target_contest.pk, cloned.pk]))
+        self.assertEqual(cloned.order, 2)
+        self.assertNotEqual(cloned.folder_name, self.source_problem.folder_name)
+        self.assertEqual(cloned.test_cases.count(), 2)
+        self.assertEqual(cloned.total_marks, 5)
+        self.assertEqual(cloned.starter_codes.get(language='python').starter_code, 'def fact(n):\n    pass\n')
+
+        cloned_dir = get_problem_dir(cloned)
+        self.assertEqual((cloned_dir / '1.in').read_text(encoding='utf-8'), '5')
+        self.assertEqual((cloned_dir / '2.out').read_text(encoding='utf-8'), '1')
+
+        # Configure options on cloned problem: update order, disable is_active, tune limits & starter code
+        cfg_url = reverse('problem_configure', args=[self.target_contest.pk, cloned.pk])
+        cfg_res = self.client.post(cfg_url, {
+            'order': '3',
+            'difficulty': 'medium',
+            'time_limit_ms': '3000',
+            'memory_limit_mb': '512',
+            # is_active omitted -> False
+            'starter_python': 'n = int(input())\nprint(n)\n',
+            'starter_cpp': '#include <iostream>\nint main() { return 0; }\n',
+            'starter_c': '',
+            'starter_java': '',
+        })
+        self.assertEqual(cfg_res.status_code, 302)
+
+        cloned.refresh_from_db()
+        self.assertEqual(cloned.order, 3)
+        self.assertFalse(cloned.is_active)
+        self.assertEqual(cloned.difficulty, 'medium')
+        self.assertEqual(cloned.time_limit_ms, 3000)
+        self.assertEqual(cloned.memory_limit_mb, 512)
+        self.assertEqual(cloned.starter_codes.count(), 2)
+        self.assertEqual(cloned.starter_codes.get(language='python').starter_code, 'n = int(input())\nprint(n)\n')
+        self.assertTrue(cloned.starter_codes.filter(language='cpp').exists())
+
+        cloned_meta = parse_init_yml(cloned_dir / 'init.yml')
+        self.assertFalse(cloned_meta['is_active'])
+        self.assertEqual(cloned_meta['time_limit_ms'], 3000)
+        self.assertEqual(cloned_meta['memory_limit_mb'], 512)
+
+        # Ensure source problem in Archive Contest remained completely untouched
+        self.source_problem.refresh_from_db()
+        self.assertTrue(self.source_problem.is_active)
+        self.assertEqual(self.source_problem.time_limit_ms, 1500)
+        self.assertEqual(
+            self.source_problem.starter_codes.get(language='python').starter_code,
+            'def fact(n):\n    pass\n',
+        )
+
+    def test_problem_switcher_and_empty_contest_configure_redirect(self):
+        """Contest problem configure selector switches between contest problems and protects non-staff."""
+        switch_url = reverse('contest_problem_configure', args=[self.target_contest.pk])
+
+        # Non-staff cannot access configure or import endpoints
+        self.client.login(username='student_22C701', password='StudentPassword123!')
+        self.assertEqual(self.client.get(switch_url).url, reverse('dashboard'))
+        self.assertEqual(
+            self.client.post(reverse('problem_import', args=[self.target_contest.pk]), {}).url,
+            reverse('dashboard'),
+        )
+
+        # Staff can switch to selected problem cleanly
+        self.client.login(username='cfg_coord', password='CoordPassword123!')
+        res = self.client.get(switch_url, {'problem': str(self.target_prob_one.pk)})
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(
+            res.url,
+            reverse('problem_configure', args=[self.target_contest.pk, self.target_prob_one.pk]),
+        )
+
+        # Empty contest gracefully redirects to manage_contest_problems
+        empty_contest = Contest.objects.create(Contest_Name='Empty Contest', Contest_State=True, is_internal=True)
+        empty_res = self.client.get(reverse('contest_problem_configure', args=[empty_contest.pk]))
+        self.assertEqual(empty_res.status_code, 302)
+        self.assertEqual(empty_res.url, reverse('manage_contest_problems', args=[empty_contest.pk]))
+
+
+class EventManagementTests(TestCase):
+    """Verify coordinator Manage Events CRUD, participant isolation, and Event vs Contest separation."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        self.coordinator = User.objects.create_user(
+            username='evt_coord',
+            email='evt_coord@example.com',
+            password='CoordPassword123!',
+            is_staff=True,
+        )
+        self.superuser = User.objects.create_superuser(
+            username='evt_admin',
+            email='evt_admin@example.com',
+            password='AdminPassword123!',
+        )
+        self.student = User.objects.create_user(
+            username='evt_student',
+            email='evt_student@example.com',
+            password='StudentPassword123!',
+            is_staff=False,
+        )
+
+    def test_manage_events_access_control(self):
+        from event.models import Event
+
+        evt = Event.objects.create(
+            Event_Name='Access Check Event',
+            Event_State=True,
+            Event_Date=timezone.now(),
+        )
+
+        # Anonymous users are redirected to login
+        for url in [
+            reverse('manage_events'),
+            reverse('event_create'),
+            reverse('event_participants', args=[evt.pk]),
+        ]:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 302)
+            self.assertIn('/sign-in/', res.url)
+
+        # Non-staff students are redirected away from coordinator views
+        self.client.login(username='evt_student', password='StudentPassword123!')
+        for url in [
+            reverse('manage_events'),
+            reverse('event_create'),
+            reverse('event_participants', args=[evt.pk]),
+        ]:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 302)
+            self.assertEqual(res.url, reverse('dashboard'))
+
+        # Staff coordinators have full portal access
+        self.client.login(username='evt_coord', password='CoordPassword123!')
+        for url in [
+            reverse('manage_events'),
+            reverse('event_create'),
+            reverse('event_participants', args=[evt.pk]),
+        ]:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 200)
+
+    def test_coordinator_create_edit_and_delete_event(self):
+        from event.models import Event
+        from registration.models import Registration
+
+        self.client.login(username='evt_coord', password='CoordPassword123!')
+
+        # Create active event via Manage Events portal (leaving GForm blank to use portal registration)
+        create_res = self.client.post(
+            reverse('event_create'),
+            {
+                'Event_Name': 'AI Coding Workshop',
+                'Event_State': 'on',
+                'Event_Date': '2026-12-30',
+                'start_time': '09:30',
+                'end_time': '12:00',
+                'venue': 'CSE Main Lab',
+                'Event_Link': '',
+                'Event_Description': 'Introductory AI coding workshop',
+                'Event_Rich_Description': 'Detailed workshop agenda and prerequisites.',
+                'additional_details': 'Speakers: Club Mentors',
+            },
+        )
+        self.assertEqual(create_res.status_code, 302)
+        self.assertEqual(create_res.url, reverse('manage_events'))
+
+        evt = Event.objects.get(Event_Name='AI Coding Workshop')
+
+        # Manage Events filters and search work, and public /events/ shows Manage Events for staff
+        list_active = self.client.get(reverse('manage_events'), {'status': 'active', 'q': 'Workshop'})
+        self.assertEqual(list_active.status_code, 200)
+        self.assertContains(list_active, 'AI Coding Workshop')
+
+        list_closed = self.client.get(reverse('manage_events'), {'status': 'closed'})
+        self.assertEqual(list_closed.status_code, 200)
+        self.assertNotContains(list_closed, 'AI Coding Workshop')
+
+        events_page = self.client.get(reverse('events'))
+        self.assertEqual(events_page.status_code, 200)
+        self.assertContains(events_page, 'AI Coding Workshop')
+        self.assertContains(events_page, reverse('manage_events'))
+
+        # Student registers via ?event=<id>
+        self.client.login(username='evt_student', password='StudentPassword123!')
+        reg_get = self.client.get(reverse('Event_Registration'), {'event': str(evt.pk)})
+        self.assertEqual(reg_get.status_code, 200)
+        self.assertEqual(reg_get.context['selected_event'], evt)
+
+        reg_post = self.client.post(
+            reverse('Event_Registration'),
+            {
+                'event': evt.pk,
+                'Event_Name': evt.Event_Name,
+                'Name': 'Ada Lovelace',
+                'Reg_No': '25C001',
+                'Email_id': 'ada@student.tce.edu',
+                'Phone_No': '9876543210',
+                'Department': 'Computer Science and Engineering',
+            },
+        )
+        self.assertEqual(reg_post.status_code, 302)
+        self.assertEqual(Registration.objects.filter(event=evt).count(), 1)
+        reg = Registration.objects.get(event=evt, Reg_No='25C001')
+        self.assertEqual(reg.Event_Name, 'AI Coding Workshop')
+        self.assertIsNone(reg.contest)
+
+        # Duplicate registration for the same student and event is blocked
+        dup_post = self.client.post(
+            reverse('Event_Registration'),
+            {
+                'event': evt.pk,
+                'Event_Name': evt.Event_Name,
+                'Name': 'Ada Lovelace',
+                'Reg_No': '25C001',
+                'Email_id': 'ada@student.tce.edu',
+                'Phone_No': '9876543210',
+                'Department': 'Computer Science and Engineering',
+            },
+        )
+        self.assertEqual(Registration.objects.filter(event=evt, Reg_No='25C001').count(), 1)
+        self.assertNotEqual(dup_post.status_code, 500)
+
+        # Closed event registration is rejected
+        closed_evt = Event.objects.create(
+            Event_Name='Archived Summit',
+            Event_State=False,
+            Event_Date=timezone.now(),
+        )
+        closed_post = self.client.post(
+            reverse('Event_Registration'),
+            {
+                'event': closed_evt.pk,
+                'Event_Name': closed_evt.Event_Name,
+                'Name': 'Grace Hopper',
+                'Reg_No': '25C002',
+                'Email_id': 'grace@student.tce.edu',
+                'Phone_No': '9876543211',
+                'Department': 'Computer Science and Engineering',
+            },
+        )
+        self.assertEqual(Registration.objects.filter(Reg_No='25C002').count(), 0)
+        self.assertNotEqual(closed_post.status_code, 302)
+
+        # Coordinator renames the event -> Registration.Event_Name syncs
+        self.client.login(username='evt_coord', password='CoordPassword123!')
+        edit_res = self.client.post(
+            reverse('event_edit', args=[evt.pk]),
+            {
+                'Event_Name': 'AI Coding Workshop Updated',
+                'Event_State': 'on',
+                'Event_Date': '2026-12-30',
+                'start_time': '10:00',
+                'end_time': '13:00',
+                'venue': 'CSE Main Lab',
+                'Event_Link': '',
+                'Event_Description': 'Updated description',
+                'Event_Rich_Description': 'Updated rich agenda',
+                'additional_details': 'Updated instructions',
+            },
+        )
+        self.assertEqual(edit_res.status_code, 302)
+        evt.refresh_from_db()
+        reg.refresh_from_db()
+        self.assertEqual(evt.Event_Name, 'AI Coding Workshop Updated')
+        self.assertEqual(reg.Event_Name, 'AI Coding Workshop Updated')
+        self.assertEqual(reg.event_id, evt.pk)
+
+        # Coordinator deletes event via confirmation view -> Event deleted, Registration preserved
+        del_get = self.client.get(reverse('event_delete', args=[evt.pk]))
+        self.assertEqual(del_get.status_code, 200)
+        self.assertContains(del_get, 'AI Coding Workshop Updated')
+
+        del_post = self.client.post(reverse('event_delete', args=[evt.pk]))
+        self.assertEqual(del_post.status_code, 302)
+        self.assertEqual(del_post.url, reverse('manage_events'))
+        self.assertFalse(Event.objects.filter(pk=evt.pk).exists())
+
+        reg.refresh_from_db()
+        self.assertIsNone(reg.event)
+        self.assertEqual(reg.Event_Name, 'AI Coding Workshop Updated')
+
+    def test_event_participants_isolation_attendance_csv_and_admin_sync(self):
+        from django.contrib import admin
+        from django.test import RequestFactory
+        from event.models import Event
+        from registration.models import Registration
+
+        evt = Event.objects.create(
+            Event_Name='Cloud Bootcamp',
+            Event_State=True,
+            Event_Date=timezone.now(),
+        )
+        contest = Contest.objects.create(
+            Contest_Name='Cloud Bootcamp',
+            Contest_State=True,
+            is_internal=True,
+        )
+
+        event_reg = Registration.objects.create(
+            Name='Student One',
+            Reg_No='25C010',
+            Email_id='s1@student.tce.edu',
+            Phone_No='9000000010',
+            Department='Computer Science and Engineering',
+            Event_Name=evt.Event_Name,
+            event=evt,
+            Attendance=False,
+        )
+        formula_reg = Registration.objects.create(
+            Name='=cmd|calc',
+            Reg_No='25C011',
+            Email_id='s2@student.tce.edu',
+            Phone_No='9000000011',
+            Department='Information Technology',
+            Event_Name=evt.Event_Name,
+            event=evt,
+            Attendance=False,
+        )
+        contest_reg = Registration.objects.create(
+            Name='Contest Only Participant',
+            Reg_No='25C999',
+            Email_id='racer@student.tce.edu',
+            Phone_No='9000000999',
+            Department='Computer Science and Engineering',
+            Event_Name=contest.Contest_Name,
+            contest=contest,
+            Attendance=False,
+        )
+
+        self.client.login(username='evt_coord', password='CoordPassword123!')
+
+        # Event participants view strictly excludes contest registrations even with matching names
+        participants_res = self.client.get(reverse('event_participants', args=[evt.pk]))
+        self.assertEqual(participants_res.status_code, 200)
+        self.assertContains(participants_res, 'Student One')
+        self.assertNotContains(participants_res, 'Contest Only Participant')
+
+        # Contest participants view likewise excludes event registrations
+        contest_part_res = self.client.get(reverse('contest_participants', args=[contest.pk]))
+        self.assertEqual(contest_part_res.status_code, 200)
+        self.assertContains(contest_part_res, 'Contest Only Participant')
+        self.assertNotContains(contest_part_res, 'Student One')
+
+        # Filter by pending/attended and search query
+        pending_res = self.client.get(reverse('event_participants', args=[evt.pk]), {'attendance': 'pending', 'q': '25C010'})
+        self.assertContains(pending_res, 'Student One')
+        self.assertNotContains(pending_res, '=cmd|calc')
+
+        attended_before = self.client.get(reverse('event_participants', args=[evt.pk]), {'attendance': 'attended'})
+        self.assertNotContains(attended_before, 'Student One')
+
+        # Toggle attendance generates Certificate_No and sets Attendance=True
+        toggle_res = self.client.post(
+            reverse('toggle_event_participant_attendance', args=[evt.pk, event_reg.pk])
+        )
+        self.assertEqual(toggle_res.status_code, 302)
+        event_reg.refresh_from_db()
+        self.assertTrue(event_reg.Attendance)
+        self.assertTrue(bool(event_reg.Certificate_No))
+
+        attended_after = self.client.get(reverse('event_participants', args=[evt.pk]), {'attendance': 'attended'})
+        self.assertContains(attended_after, 'Student One')
+
+        # CSV export sanitizes formula prefixes and excludes contest participants
+        csv_res = self.client.get(reverse('export_event_participants_csv', args=[evt.pk]))
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertIn('text/csv', csv_res['Content-Type'])
+        csv_body = csv_res.content.decode('utf-8')
+        self.assertIn("'=cmd|calc", csv_body)
+        self.assertIn('Student One', csv_body)
+        self.assertNotIn('Contest Only Participant', csv_body)
+
+        # Django Admin Event change page loads cleanly and save_model syncs linked Event_Name
+        self.client.login(username='evt_admin', password='AdminPassword123!')
+        admin_get = self.client.get(reverse('admin:event_event_change', args=[evt.pk]))
+        self.assertEqual(admin_get.status_code, 200)
+
+        rf = RequestFactory()
+        admin_req = rf.post(reverse('admin:event_event_change', args=[evt.pk]))
+        admin_req.user = self.superuser
+        evt.Event_Name = 'Cloud Bootcamp Admin Renamed'
+        admin.site._registry[Event].save_model(admin_req, evt, form=None, change=True)
+
+        event_reg.refresh_from_db()
+        formula_reg.refresh_from_db()
+        contest_reg.refresh_from_db()
+        self.assertEqual(event_reg.Event_Name, 'Cloud Bootcamp Admin Renamed')
+        self.assertEqual(formula_reg.Event_Name, 'Cloud Bootcamp Admin Renamed')
+        self.assertEqual(contest_reg.Event_Name, 'Cloud Bootcamp')
+
+    def test_event_schedule_venue_poster_upload_and_gform_option_a(self):
+        import io
+        from pathlib import Path
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from event.models import Event
+
+        def _make_png_file(name):
+            buf = io.BytesIO()
+            Image.new('RGB', (16, 16), color=(124, 4, 27)).save(buf, format='PNG')
+            return SimpleUploadedFile(name, buf.getvalue(), content_type='image/png')
+
+        tmp_media_dir = tempfile.mkdtemp(prefix='agc_test_media_')
+        try:
+            with override_settings(MEDIA_ROOT=tmp_media_dir):
+                self.client.login(username='evt_coord', password='CoordPassword123!')
+
+                # Invalid time range (end_time <= start_time) is rejected
+                invalid_res = self.client.post(
+                    reverse('event_create'),
+                    {
+                        'Event_Name': 'Invalid Time Event',
+                        'Event_State': 'on',
+                        'Event_Date': '2026-12-30',
+                        'start_time': '14:00',
+                        'end_time': '13:00',
+                        'venue': 'Auditorium',
+                    },
+                )
+                self.assertEqual(invalid_res.status_code, 200)
+                self.assertContains(invalid_res, 'End time must be after start time.')
+                self.assertFalse(Event.objects.filter(Event_Name='Invalid Time Event').exists())
+
+                # Meeting link (Google Meet) is rejected in Create Event & model validation
+                gmeet_res = self.client.post(
+                    reverse('event_create'),
+                    {
+                        'Event_Name': 'Blocked Meet Event',
+                        'Event_State': 'on',
+                        'Event_Date': '2026-12-30',
+                        'start_time': '10:00',
+                        'Event_Link': 'https://meet.google.com/abc-defg-hij',
+                    },
+                )
+                self.assertEqual(gmeet_res.status_code, 200)
+                self.assertContains(gmeet_res, 'not a meeting link')
+                self.assertFalse(Event.objects.filter(Event_Name='Blocked Meet Event').exists())
+
+                # Create GForm event with normal cover image URL + device poster upload + venue + time range + additional details
+                poster1 = _make_png_file('poster_v1.png')
+                create_res = self.client.post(
+                    reverse('event_create'),
+                    {
+                        'Event_Name': 'GenAI Hands-On Day',
+                        'Event_State': 'on',
+                        'Event_Date': '2026-12-30',
+                        'start_time': '10:00',
+                        'end_time': '12:30',
+                        'venue': 'CSE Seminar Hall',
+                        'Event_Link': 'https://forms.gle/tce-ai-bootcamp',
+                        'Event_Poster': 'https://images.unsplash.com/photo-1517694712202-14dd9538aa97?w=600',
+                        'Event_Description': 'Hands-on LLM and RAG session.',
+                        'Event_Rich_Description': '<p>Full architecture walkthrough.</p>',
+                        'additional_details': 'Bring a charged laptop.',
+                        'poster_image': poster1,
+                    },
+                )
+                self.assertEqual(create_res.status_code, 302)
+                gform_evt = Event.objects.get(Event_Name='GenAI Hands-On Day')
+                self.assertEqual(gform_evt.venue, 'CSE Seminar Hall')
+                self.assertEqual(gform_evt.formatted_time_range, '10:00 AM – 12:30 PM')
+                self.assertEqual(
+                    gform_evt.cover_image_url,
+                    'https://images.unsplash.com/photo-1517694712202-14dd9538aa97?w=600',
+                )
+                self.assertTrue(bool(gform_evt.poster_image.name))
+                old_poster_path = Path(tmp_media_dir) / gform_evt.poster_image.name
+                self.assertTrue(old_poster_path.exists())
+
+                # Legacy event with a Google Meet link in DB must NOT send Register to Google Meet
+                legacy_evt = Event.objects.create(
+                    Event_Name='Algo Club Meetup',
+                    Event_State=True,
+                    venue='CSE Lab 2',
+                    Event_Link='https://meet.google.com/legacy-room',
+                )
+
+                # User /events/ shows cover image at top, Poster button modal for uploaded poster, Details modal, GForm Register, and no Google Meet link
+                events_res = self.client.get(reverse('events'))
+                self.assertEqual(events_res.status_code, 200)
+                self.assertContains(events_res, 'GenAI Hands-On Day')
+                self.assertContains(events_res, '10:00 AM – 12:30 PM')
+                self.assertContains(events_res, 'CSE Seminar Hall')
+                self.assertContains(events_res, 'Hands-on LLM and RAG session.')
+                self.assertContains(events_res, 'Full architecture walkthrough.')
+                self.assertContains(events_res, 'Bring a charged laptop.')
+                self.assertContains(events_res, 'https://images.unsplash.com/photo-1517694712202-14dd9538aa97?w=600')
+                self.assertContains(events_res, f'#posterModal{gform_evt.id}')
+                self.assertContains(events_res, f'#detailsModal{gform_evt.id}')
+                self.assertContains(events_res, gform_evt.poster_url)
+                self.assertContains(events_res, 'https://forms.gle/tce-ai-bootcamp')
+                self.assertContains(events_res, f"{reverse('Event_Registration')}?event={legacy_evt.id}")
+                self.assertNotContains(events_res, f'#posterModal{legacy_evt.id}')
+                self.assertNotContains(events_res, 'https://meet.google.com/legacy-room')
+                self.assertNotContains(events_res, 'Join Link')
+                self.assertNotContains(events_res, 'Event Registration Form')
+
+                # Replace poster image removes old file cleanly
+                poster2 = _make_png_file('poster_v2.png')
+                edit_res = self.client.post(
+                    reverse('event_edit', args=[gform_evt.pk]),
+                    {
+                        'Event_Name': 'GenAI Hands-On Day',
+                        'Event_State': 'on',
+                        'Event_Date': '2026-12-30',
+                        'start_time': '10:00',
+                        'end_time': '12:30',
+                        'venue': 'CSE Seminar Hall',
+                        'Event_Link': 'https://forms.gle/tce-ai-bootcamp',
+                        'Event_Description': 'Hands-on LLM and RAG session.',
+                        'Event_Rich_Description': '<p>Full architecture walkthrough.</p>',
+                        'additional_details': 'Bring a charged laptop.',
+                        'poster_image': poster2,
+                    },
+                )
+                self.assertEqual(edit_res.status_code, 302)
+                gform_evt.refresh_from_db()
+                new_poster_path = Path(tmp_media_dir) / gform_evt.poster_image.name
+                self.assertFalse(old_poster_path.exists())
+                self.assertTrue(new_poster_path.exists())
+
+                # Deleting event removes uploaded poster from storage
+                del_res = self.client.post(reverse('event_delete', args=[gform_evt.pk]))
+                self.assertEqual(del_res.status_code, 302)
+                self.assertFalse(new_poster_path.exists())
+        finally:
+            shutil.rmtree(tmp_media_dir, ignore_errors=True)
+
+    def test_online_and_offline_event_modes(self):
+        from event.models import Event
+
+        self.client.login(username='evt_coord', password='CoordPassword123!')
+
+        # Create an Online event -> venue should be cleared and not required
+        online_res = self.client.post(
+            reverse('event_create'),
+            {
+                'Event_Name': 'Cloud Architecture Webinar',
+                'event_mode': 'online',
+                'Event_State': 'on',
+                'Event_Date': '2027-01-12',
+                'start_time': '18:00',
+                'end_time': '19:30',
+                'venue': 'Should Be Cleared',
+                'Event_Link': 'https://forms.gle/cloud-webinar-reg',
+                'Event_Description': 'Live system design and Kubernetes walkthrough.',
+            },
+        )
+        self.assertEqual(online_res.status_code, 302)
+        online_evt = Event.objects.get(Event_Name='Cloud Architecture Webinar')
+        self.assertEqual(online_evt.event_mode, Event.MODE_ONLINE)
+        self.assertTrue(online_evt.is_online)
+        self.assertEqual(online_evt.venue, '')
+
+        # Create an Offline event -> keeps venue as before
+        offline_res = self.client.post(
+            reverse('event_create'),
+            {
+                'Event_Name': 'On-Campus DSA Workshop',
+                'event_mode': 'offline',
+                'Event_State': 'on',
+                'Event_Date': '2027-01-15',
+                'start_time': '10:00',
+                'end_time': '12:00',
+                'venue': 'Main Auditorium',
+                'Event_Description': 'Hands-on problem solving on campus.',
+            },
+        )
+        self.assertEqual(offline_res.status_code, 302)
+        offline_evt = Event.objects.get(Event_Name='On-Campus DSA Workshop')
+        self.assertEqual(offline_evt.event_mode, Event.MODE_OFFLINE)
+        self.assertFalse(offline_evt.is_online)
+        self.assertEqual(offline_evt.venue, 'Main Auditorium')
+
+        # Public /events/ shows Online and Offline badges alongside Upcoming, and hides venue for online event
+        events_res = self.client.get(reverse('events'))
+        self.assertEqual(events_res.status_code, 200)
+        self.assertContains(events_res, 'badge-online')
+        self.assertContains(events_res, 'Online')
+        self.assertContains(events_res, 'badge-offline')
+        self.assertContains(events_res, 'Offline')
+        self.assertContains(events_res, 'Main Auditorium')
+        self.assertNotContains(events_res, 'Should Be Cleared')
+
+        # Admin event add page loads with event_mode selector and venue toggle script
+        self.client.login(username='evt_admin', password='AdminPassword123!')
+        admin_add = self.client.get(reverse('admin:event_event_add'))
+        self.assertEqual(admin_add.status_code, 200)
+        self.assertContains(admin_add, 'id_event_mode')
+        self.assertContains(admin_add, 'toggleAdminVenue')
+
+    def test_event_participants_csv_import_from_google_form(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from event.models import Event
+        from registration.models import Registration
+
+        evt = Event.objects.create(
+            Event_Name='Django GForm Workshop',
+            Event_State=True,
+            Event_Link='https://forms.gle/django-ws',
+            Event_Date=timezone.now(),
+        )
+        Registration.objects.create(
+            Name='Existing Student',
+            Reg_No='25C001',
+            Email_id='existing@student.tce.edu',
+            Department='Computer Science and Engineering',
+            Event_Name=evt.Event_Name,
+            event=evt,
+        )
+
+        self.client.login(username='evt_coord', password='CoordPassword123!')
+
+        # Download sample CSV works
+        sample_res = self.client.get(reverse('download_event_participants_csv_sample', args=[evt.pk]))
+        self.assertEqual(sample_res.status_code, 200)
+        self.assertIn('text/csv', sample_res['Content-Type'])
+        self.assertIn('Name,Reg_No,Department,Email_id,Phone_No', sample_res.content.decode('utf-8'))
+
+        # Google Form style CSV with duplicate DB row, in-CSV duplicate, and short dept names
+        csv_text = (
+            "Timestamp,Email Address,Full Name,Register Number,Department,Phone Number\n"
+            "2026/12/23 10:00:00 AM,existing@student.tce.edu,Existing Student,25c001,CSE,9000000001\n"
+            "2026/12/23 10:05:00 AM,karthik@student.tce.edu,Karthik R,25c012,IT,9000000012\n"
+            "2026/12/23 10:06:00 AM,divya@student.tce.edu,Divya S,25C013,ECE,9000000013\n"
+            "2026/12/23 10:07:00 AM,karthik@student.tce.edu,Karthik Duplicate,25C012,IT,9000000012\n"
+            "2026/12/23 10:08:00 AM,noname@student.tce.edu,,25C014,CSE,9000000014\n"
+        )
+        csv_upload = SimpleUploadedFile('gform_responses.csv', csv_text.encode('utf-8-sig'), content_type='text/csv')
+        import_res = self.client.post(
+            reverse('event_participants', args=[evt.pk]),
+            {'csv_file': csv_upload, 'mark_attended': 'on'},
+        )
+        self.assertEqual(import_res.status_code, 302)
+        self.assertEqual(evt.registration_count, 3)
+
+        karthik = Registration.objects.get(event=evt, Reg_No='25C012')
+        self.assertEqual(karthik.Name, 'Karthik R')
+        self.assertEqual(karthik.Department, 'Information Technology')
+        self.assertTrue(karthik.Attendance)
+        self.assertTrue(bool(karthik.Certificate_No))
+
+        divya = Registration.objects.get(event=evt, Reg_No='25C013')
+        self.assertEqual(divya.Department, 'Electronics and Communication Engineering')
+        self.assertTrue(divya.Attendance)
+        self.assertNotEqual(karthik.Certificate_No, divya.Certificate_No)
+
+        # Manage Events page reflects updated participant count immediately
+        manage_res = self.client.get(reverse('manage_events'))
+        self.assertEqual(manage_res.status_code, 200)
+        self.assertContains(manage_res, 'Django GForm Workshop')
+        evt_annotated = next(e for e in manage_res.context['events'] if e.pk == evt.pk)
+        self.assertEqual(evt_annotated.participant_count, 3)
+        self.assertEqual(evt_annotated.attended_count, 2)
+
+        # Invalid CSV missing required columns shows inline error cleanly without 500
+        bad_csv = SimpleUploadedFile('bad.csv', b'Foo,Bar\n1,2\n', content_type='text/csv')
+        bad_res = self.client.post(
+            reverse('event_participants', args=[evt.pk]),
+            {'csv_file': bad_csv},
+        )
+        self.assertEqual(bad_res.status_code, 200)
+        self.assertContains(bad_res, 'Name and Reg No')
+
+
+

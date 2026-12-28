@@ -23,7 +23,6 @@ from django.utils import timezone
 from django.template.defaultfilters import date as date_filter
 
 from reportlab.lib.colors import HexColor
-from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -31,7 +30,13 @@ from pypdf import PdfReader, PdfWriter
 
 from event.models import Contest, Event
 from .models import Registration, Certification
-from .forms import SignUpForm, ContestRegistrationForm, eventRegistrationUpdateForm, contestRegistrationUpdateForm
+from .forms import (
+    SignUpForm,
+    EventRegistrationForm,
+    ContestRegistrationForm,
+    eventRegistrationUpdateForm,
+    contestRegistrationUpdateForm,
+)
 
 
 def home(request):
@@ -114,6 +119,9 @@ def student_dashboard(request):
             'managed_contests_count': Contest.objects.count(),
             'active_contests_count': Contest.objects.filter(Contest_State=True).count(),
             'total_contest_registrations': Registration.objects.filter(contest__isnull=False).count(),
+            'managed_events_count': Event.objects.count(),
+            'active_events_count': Event.objects.filter(Event_State=True).count(),
+            'total_event_registrations': Registration.objects.filter(event__isnull=False).count(),
         })
     return render(request, 'registration/dashboard.html', context)
 
@@ -137,8 +145,8 @@ def extract_reg_no(username):
 
 class EventRegistration(CreateView):
     model = Registration
+    form_class = EventRegistrationForm
     template_name = 'registration/Registration.html'
-    fields = ['Name', 'Reg_No', 'Email_id', 'Phone_No', 'Department', 'Event_Name']
     success_url = '/dashboard/'
 
     def get_initial(self):
@@ -148,18 +156,39 @@ class EventRegistration(CreateView):
             initial['Name'] = f"{u.first_name} {u.last_name}".strip() or u.username
             initial['Email_id'] = u.email
             initial['Reg_No'] = extract_reg_no(u.username)
+        event_id = self.request.GET.get('event')
+        if event_id and event_id.isdigit():
+            event_obj = Event.objects.filter(pk=int(event_id), Event_State=True).first()
+            if event_obj:
+                initial['event'] = event_obj
+                initial['Event_Name'] = event_obj.Event_Name
         return initial
 
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        event_id = self.request.GET.get('event')
+        if event_id and event_id.isdigit():
+            context['selected_event'] = Event.objects.filter(pk=int(event_id)).first()
+        return context
+
     def form_valid(self, form):
-        reg_no = form.cleaned_data.get('Reg_No', '').strip().upper()
-        event_name = form.cleaned_data.get('Event_Name')
-        # Check duplicate
-        if Registration.objects.filter(Reg_No__iexact=reg_no, Event_Name=event_name).exists():
+        from django.db.models import Q
+
+        reg_no = (form.cleaned_data.get('Reg_No') or '').strip().upper()
+        event_obj = form.cleaned_data.get('event')
+        event_name = (form.cleaned_data.get('Event_Name') or '').strip()
+
+        dup_filter = Q(Event_Name__iexact=event_name, contest__isnull=True)
+        if event_obj:
+            dup_filter |= Q(event=event_obj)
+
+        if Registration.objects.filter(Reg_No__iexact=reg_no).filter(dup_filter).exists():
             messages.warning(self.request, f'You are already registered for {event_name}!')
             return redirect('dashboard' if self.request.user.is_authenticated else 'home')
 
-        # Auto-assign unique Certificate_No placeholder
         form.instance.Reg_No = reg_no
+        form.instance.event = event_obj
+        form.instance.Event_Name = event_name
         form.instance.Certificate_No = generate_unique_cert_no(reg_no, event_name)
         messages.success(self.request, f'Thank you for registering for {event_name}!')
         return super().form_valid(form)
@@ -269,86 +298,73 @@ def contest_feedback(request):
 
 # --- CERTIFICATE GENERATION & VERIFICATION ---
 
-def get_template_path(event_name):
-    """Map event or contest name to preserved official PDF templates."""
-    name_lower = (event_name or '').lower()
+def get_template_path(event_name=None):
+    """Return the unified Algo Geeks Club certificate PDF template path."""
     base_media = os.path.join(settings.BASE_DIR, 'registration', 'static', 'media')
-
-    if 'february' in name_lower:
-        candidate = os.path.join(base_media, 'feb.pdf')
-    elif 'march' in name_lower:
-        candidate = os.path.join(base_media, 'march.pdf')
-    elif 'april' in name_lower:
-        candidate = os.path.join(base_media, 'april.pdf')
-    elif 'may' in name_lower:
-        candidate = os.path.join(base_media, 'may.pdf')
-    elif 'june' in name_lower:
-        candidate = os.path.join(base_media, 'june.pdf')
-    else:
-        candidate = os.path.join(base_media, 'participation.pdf')
-
-    if os.path.exists(candidate):
-        return candidate
-    # Fallback to basedoc or participation
-    fallback = os.path.join(base_media, 'participation.pdf')
-    if os.path.exists(fallback):
-        return fallback
+    participation = os.path.join(base_media, 'participation.pdf')
+    if os.path.exists(participation):
+        return participation
     return os.path.join(base_media, 'basedoc.pdf')
+
+
+def _draw_fitted_centered_text(pdf_canvas, text, center_x, y, max_width, font_name, base_size, min_size=9.5):
+    """Draw centered text scaled down in 0.5 pt increments until it fits within max_width."""
+    font_size = float(base_size)
+    while font_size > min_size and pdfmetrics.stringWidth(text, font_name, font_size) > max_width:
+        font_size -= 0.5
+    pdf_canvas.setFont(font_name, font_size)
+    pdf_canvas.drawCentredString(center_x, y, text)
+
+
+def _resolve_certificate_date(reg_item):
+    """Return formatted DD-Mon-YYYY contest or event date for a certificate."""
+    contest = getattr(reg_item, 'contest', None) or Contest.objects.filter(
+        Contest_Name=reg_item.Event_Name
+    ).first()
+    target_dt = None
+    if contest:
+        target_dt = getattr(contest, 'effective_start', None) or contest.Contest_Date
+    if target_dt is None:
+        evt = Event.objects.filter(Event_Name=reg_item.Event_Name).first()
+        if evt and evt.Event_Date:
+            target_dt = evt.Event_Date
+    if target_dt is None:
+        target_dt = timezone.now()
+    if isinstance(target_dt, datetime) and timezone.is_aware(target_dt):
+        target_dt = timezone.localtime(target_dt)
+    return target_dt.strftime('%d-%b-%Y')
+
+
+def _resolve_certificate_name_font():
+    """Return (font_name, base_size) for the stylized recipient name with cross-platform fallback."""
+    candidates = (
+        (
+            'CertMonotypeCorsiva',
+            os.path.join(settings.BASE_DIR, 'registration', 'static', 'fonts', 'MonotypeCorsiva.ttf'),
+            38.0,
+        ),
+        ('CertMonotypeCorsiva', r'C:\Windows\Fonts\MTCORSVA.TTF', 38.0),
+        ('CertLucidaCalligraphy', r'C:\Windows\Fonts\LCALLIG.TTF', 30.0),
+        ('CertGabriola', r'C:\Windows\Fonts\Gabriola.ttf', 40.0),
+    )
+    registered = set(pdfmetrics.getRegisteredFontNames())
+    for font_name, font_path, base_size in candidates:
+        if font_name in registered:
+            return font_name, base_size
+        if os.path.exists(font_path):
+            try:
+                pdfmetrics.registerFont(TTFont(font_name, font_path))
+                return font_name, base_size
+            except Exception:
+                continue
+    return 'Times-BoldItalic', 32.0
 
 
 def generate_certificate_pdf(reg_item):
     """
     Generate an authentic PDF participation certificate stamped on top
-    of the preserved official TCE Coders Club template.
+    of the Algo Geeks Club landscape template with aligned typography.
     """
-    buffer = BytesIO()
-    p = canvas.Canvas(buffer, pagesize=A4)
-
-    # 1. Student Name (Centered above 300 pt)
-    p.setFont("Helvetica-Bold", 24)
-    p.setFillColor(HexColor(0x212B47))
-    student_name = str(reg_item.Name or 'Participant')
-    p.drawCentredString(297, 305, student_name)
-
-    # 2. Registration Number (bottom left)
-    p.setFont("Helvetica", 11)
-    p.setFillColor(HexColor(0x444444))
-    reg_no = str(reg_item.Reg_No or '')
-    p.drawString(115, 25, f"Reg: {reg_no}")
-
-    # 3. Certificate Number / Verification ID (bottom right)
-    cert_no = reg_item.Certificate_No or generate_unique_cert_no(reg_no, reg_item.Event_Name)
-    p.drawRightString(500, 25, f"Cert ID: {cert_no}")
-
-    # 4. Event / Contest Name
-    event_title = str(reg_item.Event_Name or 'Coding Contest')
-    try:
-        pdfmetrics.registerFont(TTFont('Vera', 'VeraBI.ttf'))
-        font_name = 'Vera'
-    except Exception:
-        font_name = 'Helvetica-Bold'
-
-    p.setFont(font_name, 13)
-    p.drawString(250, 230, event_title)
-
-    # 5. Date
-    event_date_str = timezone.now().strftime('%d-%b-%Y')
-    contest = Contest.objects.filter(Contest_Name=reg_item.Event_Name).first()
-    if contest and contest.Contest_Date:
-        event_date_str = date_filter(contest.Contest_Date, 'd-M-Y')
-    else:
-        evt = Event.objects.filter(Event_Name=reg_item.Event_Name).first()
-        if evt and evt.Event_Date:
-            event_date_str = date_filter(evt.Event_Date, 'd-M-Y')
-
-    p.drawString(500, 230, event_date_str)
-
-    p.showPage()
-    p.save()
-
-    buffer.seek(0)
-    overlay_reader = PdfReader(buffer)
-
     template_file = get_template_path(reg_item.Event_Name)
     if not os.path.exists(template_file):
         raise FileNotFoundError(f"Certificate template not found: {template_file}")
@@ -357,6 +373,42 @@ def generate_certificate_pdf(reg_item):
         template_reader = PdfReader(f)
         writer = PdfWriter()
         template_page = template_reader.pages[0]
+        page_width = float(template_page.mediabox.right)
+        page_height = float(template_page.mediabox.top)
+
+        buffer = BytesIO()
+        p = canvas.Canvas(buffer, pagesize=(page_width, page_height))
+
+        # 1. Student Name in a stylized calligraphic font and distinct crimson tone over gold line (y=299.0)
+        name_font, name_base_size = _resolve_certificate_name_font()
+        p.setFillColor(HexColor(0x7C041B))
+        student_name = str(reg_item.Name or 'Participant')
+        _draw_fitted_centered_text(p, student_name, 420.43, 311.0, 405.0, name_font, name_base_size, min_size=15.0)
+
+        # 2. Contest / Event Name in black aligned to "has participated in the" baseline (y=262.0)
+        p.setFillColor(HexColor(0x111111))
+        event_title = str(reg_item.Event_Name or 'Coding Contest')
+        _draw_fitted_centered_text(p, event_title, 348.56, 262.0, 198.0, 'Times-Bold', 17.0, min_size=10.0)
+
+        # 3. Date in matching black aligned to "held on" baseline (y=262.0) over gold underline
+        p.setFillColor(HexColor(0x111111))
+        event_date_str = _resolve_certificate_date(reg_item)
+        _draw_fitted_centered_text(p, event_date_str, 592.57, 262.0, 120.0, 'Times-Bold', 17.0, min_size=10.0)
+
+        # 4. Certificate ID & Reg No aligned to "E-Certificate No :" (12pt baseline y=24.96)
+        reg_no = str(reg_item.Reg_No or '')
+        cert_no = reg_item.Certificate_No or generate_unique_cert_no(reg_no, reg_item.Event_Name)
+        cert_label = f"{cert_no}  (Reg: {reg_no})" if reg_no else cert_no
+        p.setFillColor(HexColor(0x202A47))
+        p.setFont('Times-Bold', 12.0)
+        p.drawString(114.0, 24.96, cert_label)
+
+        p.showPage()
+        p.save()
+
+        buffer.seek(0)
+        overlay_reader = PdfReader(buffer)
+
         template_page.merge_page(overlay_reader.pages[0])
         writer.add_page(template_page)
 

@@ -91,6 +91,7 @@
               <th scope="col">Mode</th>
               <th scope="col">Schedule</th>
               <th scope="col">Status</th>
+              <th scope="col">Problems</th>
               <th scope="col">Participants</th>
               <th scope="col" class="text-end pe-4">Actions</th>
             </tr>
@@ -132,6 +133,11 @@
                 {% endif %}
               </td>
               <td class="tabular-nums">
+                <a href="{% url 'manage_contest_problems' contest.pk %}" class="btn btn-sm btn-outline-dark">
+                  <i class="bi bi-code-square me-1" aria-hidden="true"></i>{{ contest.problems_total }}
+                </a>
+              </td>
+              <td class="tabular-nums">
                 <a href="{% url 'contest_participants' contest.pk %}" class="btn btn-sm btn-outline-dark">
                   <i class="bi bi-people me-1" aria-hidden="true"></i>{{ contest.participant_count }}{% if contest.max_participants %} / {{ contest.max_participants }}{% endif %}
                 </a>
@@ -139,6 +145,14 @@
               </td>
               <td class="text-end pe-4">
                 <div class="d-inline-flex gap-1">
+                  <a
+                    href="{% url 'manage_contest_problems' contest.pk %}"
+                    class="btn btn-sm btn-outline-secondary"
+                    aria-label="Manage problems for {{ contest.Contest_Name }}"
+                    title="Manage Problems"
+                  >
+                    <i class="bi bi-code-square" aria-hidden="true"></i>
+                  </a>
                   <a
                     href="{% url 'contest_participants' contest.pk %}"
                     class="btn btn-sm btn-outline-secondary"
