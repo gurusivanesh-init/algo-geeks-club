@@ -211,3 +211,49 @@ MAX_HIDDEN_TEST_CASES_PER_PROBLEM = int(os.environ.get('MAX_HIDDEN_TEST_CASES_PE
 
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Optional isolated Judge0 deployment for internal contests
+JUDGE_URL = os.getenv('JUDGE_URL', '')
+JUDGE_TOKEN = os.getenv('JUDGE_TOKEN', '')
+from event.languages import CATALOG
+JUDGE_LANGUAGES = {key: int(os.getenv('JUDGE_' + key.upper(), default))
+                   for key, (_, default) in CATALOG.items()}
+
+# Private default. Never fall back to sending code or hidden tests to a public provider.
+BUILD_X_PYTHON_ENGINE = os.getenv('BUILD_X_PYTHON_ENGINE', 'local').strip().lower()
+BUILD_X_LOCAL_COMPILERS = (
+    os.getenv('BUILD_X_LOCAL_COMPILERS') == '1'
+    if 'BUILD_X_LOCAL_COMPILERS' in os.environ
+    else None
+)
+BUILD_X_TRUST_JUDGE = os.getenv('BUILD_X_TRUST_JUDGE', '0') == '1'
+BUILD_X_SLOTS = max(1, min(16, int(os.getenv('BUILD_X_SLOTS', '2'))))
+# Persistent submission queue configuration
+
+BUILD_X_ASYNC_SUBMISSIONS = (
+    os.getenv('BUILD_X_ASYNC_SUBMISSIONS', '0') == '1'
+)
+
+BUILD_X_QUEUE_LIMIT = max(
+    1,
+    int(os.getenv('BUILD_X_QUEUE_LIMIT', '200'))
+)
+
+BUILD_X_QUEUE_USER_LIMIT = max(
+    1,
+    int(os.getenv('BUILD_X_QUEUE_USER_LIMIT', '1'))
+)
+
+BUILD_X_QUEUE_MAX_ATTEMPTS = max(
+    1,
+    int(os.getenv('BUILD_X_QUEUE_MAX_ATTEMPTS', '3'))
+)
+
+BUILD_X_QUEUE_POLL_SECONDS = max(
+    0.5,
+    float(os.getenv('BUILD_X_QUEUE_POLL_SECONDS', '2'))
+)
+BUILD_X_QUEUE_LEASE_SECONDS = max(
+    1800,
+    int(os.getenv('BUILD_X_QUEUE_LEASE_SECONDS', '1800'))
+)

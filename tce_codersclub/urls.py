@@ -9,6 +9,7 @@ from django.urls import path, include
 from machina import urls as machina_urls
 
 from event import views as event_views
+from event import dashboard as dashboard_views
 from registration import views as registration_views
 
 admin.site.site_header = 'Algo Geeks Club Dashboard'
@@ -16,6 +17,12 @@ admin.site.index_title = 'Admin'
 admin.site.site_title = 'Algo Geeks Club'
 
 urlpatterns = [
+    path("", include("event.arena")),
+    path(
+        'manage/evaluations/',
+        dashboard_views.evaluation_dashboard,
+        name='evaluation_dashboard',
+    ),
     # Core pages
     path('', event_views.home, name='home'),
     path('events/', event_views.events, name='events'),
@@ -29,6 +36,11 @@ urlpatterns = [
         'manage/events/<int:pk>/participants/<int:reg_id>/toggle-attendance/',
         event_views.toggle_event_participant_attendance,
         name='toggle_event_participant_attendance',
+    ),
+    path(
+        'manage/events/<int:pk>/participants/<int:reg_id>/achievement/',
+        event_views.set_event_participant_achievement,
+        name='set_event_participant_achievement',
     ),
     path(
         'manage/events/<int:pk>/participants/export/',
@@ -49,6 +61,11 @@ urlpatterns = [
         'manage/contests/<int:pk>/participants/<int:reg_id>/toggle-attendance/',
         event_views.toggle_participant_attendance,
         name='toggle_participant_attendance',
+    ),
+    path(
+        'manage/contests/<int:pk>/participants/<int:reg_id>/achievement/',
+        event_views.set_contest_participant_achievement,
+        name='set_contest_participant_achievement',
     ),
     path(
         'manage/contests/<int:pk>/participants/export/',

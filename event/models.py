@@ -2,6 +2,7 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from .languages import CHOICES
 from django.db import models
 from django.utils import timezone
 from django.utils.text import slugify
@@ -146,8 +147,8 @@ class Contest(models.Model):
     Contest_Link = models.URLField(
         max_length=200,
         blank=True,
-        default='https://www.hackerrank.com/ctrl-alt-code',
-        help_text="External contest URL (optional for built-in contests)"
+        default='',
+        help_text="External contest URL (used only when Built-in Club Coding Contest is disabled)"
     )
     Contest_Date = models.DateTimeField(default=timezone.now)
     Contest_State = models.BooleanField(default=True, help_text="True if active/upcoming, False if closed")
@@ -167,7 +168,7 @@ class Contest(models.Model):
         help_text="Show direct contest entry link on the Ongoing Contests page for registered participants"
     )
     allowed_languages = models.CharField(
-        max_length=120,
+        max_length=300,
         default='python,cpp,c,java',
         help_text="Comma-separated language codes allowed for submissions (e.g., python,cpp,c,java)"
     )
@@ -201,6 +202,8 @@ class Contest(models.Model):
     def clean(self):
         """Validate contest timing and registration deadline consistency."""
         super().clean()
+        if self.is_internal:
+            self.Contest_Link = ''
         errors = {}
         if self.start_time and self.end_time and self.end_time <= self.start_time:
             errors['end_time'] = "End time must be after start time."
@@ -365,12 +368,7 @@ class Problem(models.Model):
 class ProblemStarterCode(models.Model):
     """Optional language-specific starter boilerplate for a problem (Requirement 4)."""
 
-    LANGUAGE_CHOICES = (
-        ('python', 'Python 3'),
-        ('cpp', 'C++'),
-        ('c', 'C'),
-        ('java', 'Java'),
-    )
+    LANGUAGE_CHOICES = CHOICES
 
     problem = models.ForeignKey(Problem, on_delete=models.CASCADE, related_name='starter_codes')
     language = models.CharField(max_length=20, choices=LANGUAGE_CHOICES)
@@ -437,6 +435,7 @@ class Submission(models.Model):
         ('RUNTIME_ERROR', 'Runtime Error'),
         ('TIME_LIMIT_EXCEEDED', 'Time Limit Exceeded'),
         ('MEMORY_LIMIT_EXCEEDED', 'Memory Limit Exceeded'),
+        ('SYSTEM_ERROR', 'System Error'),
         ('DISQUALIFIED', 'Disqualified'),
     )
 
@@ -482,6 +481,139 @@ class Submission(models.Model):
         return self.score
 
 
+class SubmissionJob(models.Model):
+    """Persistent background evaluation job for a submission."""
+
+    STATE_CHOICES = (
+        ('QUEUED', 'Queued'),
+        ('RUNNING', 'Running'),
+        ('COMPLETED', 'Completed'),
+        ('FAILED', 'Failed'),
+        ('CANCELLED', 'Cancelled'),
+    )
+
+    ENGINE_CHOICES = (
+        ('local', 'Local Python'),
+        ('judge0', 'Judge0'),
+    )
+
+    submission = models.OneToOneField(
+        Submission,
+        on_delete=models.CASCADE,
+        related_name='evaluation_job'
+    )
+
+    engine = models.CharField(
+        max_length=20,
+        choices=ENGINE_CHOICES
+    )
+
+    state = models.CharField(
+        max_length=20,
+        choices=STATE_CHOICES,
+        default='QUEUED'
+    )
+
+    queued_at = models.DateTimeField(
+        default=timezone.now
+    )
+
+    claimed_at = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    lease_expires_at = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    claim_token = models.CharField(
+        max_length=64,
+        blank=True,
+        default=''
+    )
+
+    retry_count = models.PositiveIntegerField(
+        default=0
+    )
+
+    next_attempt_at = models.DateTimeField(
+        default=timezone.now
+    )
+
+    problem_revision = models.DateTimeField()
+
+    case_fingerprint = models.CharField(
+        max_length=64
+    )
+
+    last_error = models.TextField(
+        blank=True,
+        default=''
+    )
+
+    completed_at = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+        ordering = ('queued_at', 'id')
+
+        indexes = [
+            models.Index(
+                fields=[
+                    'state',
+                    'next_attempt_at',
+                    'queued_at'
+                ],
+                name='job_queue_ready_idx'
+            ),
+            models.Index(
+                fields=[
+                    'state',
+                    'lease_expires_at'
+                ],
+                name='job_lease_expiry_idx'
+            ),
+        ]
+
+    def __str__(self):
+        return (
+            f"Job #{self.pk} - "
+            f"Submission #{self.submission_id} "
+            f"[{self.state}]"
+        )
+
+    class Meta:
+        ordering = ('queued_at', 'id')
+
+        indexes = [
+            models.Index(
+                fields=[
+                    'state',
+                    'next_attempt_at',
+                    'queued_at'
+                ],
+                name='job_queue_ready_idx'
+            ),
+
+            models.Index(
+                fields=[
+                    'state',
+                    'lease_expires_at'
+                ],
+                name='job_lease_expiry_idx'
+            ),
+        ]
+
+    def __str__(self):
+        return (
+            f"Job #{self.pk} - "
+            f"Submission #{self.submission_id} "
+            f"[{self.state}]"
+        )
 class TestCaseResult(models.Model):
     """Per-test-case verdict recorded by the Judge Server (Requirement 5)."""
 
@@ -531,3 +663,20 @@ class LeaderboardEntry(models.Model):
     def __str__(self):
         rank_str = f"#{self.rank}" if self.rank else "Unranked"
         return f"{self.contest.Contest_Name} | {rank_str} {self.user} ({self.total_score} pts)"
+
+
+class ContestCompletion(models.Model):
+    """Records when an individual participant submits and ends an internal contest."""
+
+    contest = models.ForeignKey(Contest, on_delete=models.CASCADE, related_name='completions')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='contest_completions')
+    completed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ('-completed_at',)
+        constraints = [
+            models.UniqueConstraint(fields=['contest', 'user'], name='uniq_contest_completion_per_user'),
+        ]
+
+    def __str__(self):
+        return f"{self.contest.Contest_Name} | {self.user} completed at {self.completed_at:%Y-%m-%d %H:%M}"

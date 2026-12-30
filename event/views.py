@@ -10,6 +10,7 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
+from django.views.decorators.cache import never_cache
 
 from event.forms import (
     ContestManageForm,
@@ -21,7 +22,7 @@ from event.forms import (
     TestCaseCSVUploadForm,
     TestCaseManageForm,
 )
-from event.models import Contest, Event, Problem, TestCase, get_test_case_limits
+from event.models import Contest, ContestCompletion, Event, Problem, TestCase, get_test_case_limits
 from event.services import (
     VALID_DIFFICULTIES,
     annotate_contest_metrics,
@@ -37,6 +38,7 @@ from event.services import (
     get_problem_deletion_impact,
     get_problem_sample_cases,
     import_problem_to_contest,
+    set_registration_achievement_rank,
     sync_contest_registrations,
     sync_event_registrations,
     update_problem_starter_codes,
@@ -123,6 +125,34 @@ def _toggle_registration_attendance(reg, fk_attr, parent_obj):
     return "Attended" if reg.Attendance else "Pending"
 
 
+def _update_registration_achievement_from_post(request, reg, fk_attr, parent_obj):
+    """Parse rank from POST ('', '1', '2', '3'), persist update, and flash status message."""
+    raw = request.POST.get('achievement_rank', '').strip()
+    if not raw:
+        rank = None
+    elif raw in ('1', '2', '3'):
+        rank = int(raw)
+    else:
+        messages.error(request, "Invalid achievement rank selected. Choose 1st, 2nd, 3rd Place, or None.")
+        return
+
+    changed_fields = []
+    if getattr(reg, f'{fk_attr}_id') is None:
+        setattr(reg, fk_attr, parent_obj)
+        changed_fields.append(fk_attr)
+    changed_fields.extend(set_registration_achievement_rank(reg, rank))
+    if changed_fields:
+        reg.save(update_fields=list(dict.fromkeys(changed_fields)))
+
+    if rank:
+        messages.success(
+            request,
+            f"Assigned {Registration.ACHIEVEMENT_RANK_LABELS[rank]} Achievement certificate to {reg.Name} ({reg.Reg_No}).",
+        )
+    else:
+        messages.info(request, f"Cleared Achievement winner rank for {reg.Name} ({reg.Reg_No}).")
+
+
 def _get_contest_and_problem(contest_id, problem_id):
     """Fetch a contest and a problem strictly scoped to that contest."""
     contest = get_object_or_404(Contest, pk=contest_id)
@@ -153,28 +183,123 @@ def events(request):
         'registered_event_ids': registered_event_ids,
         'registered_event_names': registered_event_names,
     })
-
-
+@never_cache
 def contests(request):
+    """Display contests and participant-specific entry availability."""
+
+    from django.db.models import BooleanField, Exists, OuterRef, Q, Value
+    from django.utils import timezone
+
+    from .arena import live
+
+    now = timezone.now()
+
     contests_qs = Contest.objects.annotate(
         reg_count=Count('registrations', distinct=True)
     ).order_by('-Contest_Date')
+
     registered_contest_ids = set()
     registered_event_names = set()
+    finished_contest_ids = set()
+
     if request.user.is_authenticated:
-        user_regs = Registration.objects.filter(models_q_filter(request.user))
-        registered_contest_ids = set(
-            user_regs.exclude(contest__isnull=True).values_list('contest_id', flat=True)
+
+        user_regs = Registration.objects.filter(
+            models_q_filter(request.user)
         )
-        registered_event_names = set(user_regs.values_list('Event_Name', flat=True))
+
+        registered_event_names = set(
+            user_regs.values_list(
+                'Event_Name', flat=True
+            )
+        )
+
+        matching_registrations = user_regs.filter(
+            Q(contest_id=OuterRef('pk'))
+            | Q(
+                contest__isnull=True,
+                Event_Name__iexact=OuterRef('Contest_Name')
+            )
+        )
+
+        contests_qs = contests_qs.annotate(
+            participant_registered=Exists(
+                matching_registrations
+            )
+        )
+
+        finished_contest_ids = set(
+            ContestCompletion.objects.filter(
+                user=request.user
+            ).values_list(
+                'contest_id', flat=True
+            )
+        )
+
+    else:
+
+        contests_qs = contests_qs.annotate(
+            participant_registered=Value(
+                False,
+                output_field=BooleanField()
+            )
+        )
+
+    contests_list = list(contests_qs)
+
+    direct_entry_contest_ids = set()
+    live_contest_ids = set()
+
+    for contest in contests_list:
+
+        contest.entry_live = live(contest, now)
+
+        contest.participant_finished = (
+            contest.pk in finished_contest_ids
+        )
+
+        if contest.participant_registered:
+            registered_contest_ids.add(contest.pk)
+
+        if not contest.Contest_State:
+            contest.entry_status = 'Closed'
+
+        elif contest.end_time and now >= contest.end_time:
+            contest.entry_status = 'Ended'
+
+        elif now < contest.effective_start:
+            contest.entry_status = 'Upcoming'
+
+        elif contest.entry_live:
+            contest.entry_status = 'Ongoing'
+
+        else:
+            contest.entry_status = 'Active'
+
+        if contest.entry_live:
+            live_contest_ids.add(contest.pk)
+
+        contest.direct_entry_available = bool(
+            request.user.is_authenticated
+            and contest.is_internal
+            and contest.allow_direct_entry
+            and contest.entry_live
+            and contest.participant_registered
+            and not contest.participant_finished
+        )
+
+        if contest.direct_entry_available:
+            direct_entry_contest_ids.add(contest.pk)
 
     return render(request, 'contests.html', {
-        'contests': contests_qs,
+        'contests': contests_list,
         'title': 'Contests',
         'registered_contest_ids': registered_contest_ids,
         'registered_event_names': registered_event_names,
+        'finished_contest_ids': finished_contest_ids,
+        'direct_entry_contest_ids': direct_entry_contest_ids,
+        'live_contest_ids': live_contest_ids,
     })
-
 
 @coordinator_required
 def manage_contests(request):
@@ -303,6 +428,16 @@ def toggle_participant_attendance(request, pk, reg_id):
     reg = get_object_or_404(_contest_registrations_queryset(contest), pk=reg_id)
     status_word = _toggle_registration_attendance(reg, 'contest', contest)
     messages.success(request, f"Marked {reg.Name} ({reg.Reg_No}) as {status_word}.")
+    return redirect('contest_participants', pk=contest.pk)
+
+
+@require_POST
+@coordinator_required
+def set_contest_participant_achievement(request, pk, reg_id):
+    """Assign or clear 1st/2nd/3rd Place winner Achievement rank for a contest participant."""
+    contest = get_object_or_404(Contest, pk=pk)
+    reg = get_object_or_404(_contest_registrations_queryset(contest), pk=reg_id)
+    _update_registration_achievement_from_post(request, reg, 'contest', contest)
     return redirect('contest_participants', pk=contest.pk)
 
 
@@ -481,6 +616,16 @@ def toggle_event_participant_attendance(request, pk, reg_id):
     reg = get_object_or_404(_event_registrations_queryset(event_obj), pk=reg_id)
     status_word = _toggle_registration_attendance(reg, 'event', event_obj)
     messages.success(request, f"Marked {reg.Name} ({reg.Reg_No}) as {status_word}.")
+    return redirect('event_participants', pk=event_obj.pk)
+
+
+@require_POST
+@coordinator_required
+def set_event_participant_achievement(request, pk, reg_id):
+    """Assign or clear 1st/2nd/3rd Place winner Achievement rank for an event participant."""
+    event_obj = get_object_or_404(Event, pk=pk)
+    reg = get_object_or_404(_event_registrations_queryset(event_obj), pk=reg_id)
+    _update_registration_achievement_from_post(request, reg, 'event', event_obj)
     return redirect('event_participants', pk=event_obj.pk)
 
 
